@@ -281,6 +281,53 @@ class UriComponentsBuilderTests {
 				UriComponentsBuilder.fromHttpUrl("http://[1abc:2abc:3abc::5ABC:6abc:8080/resource"));
 	}
 
+	@ParameterizedTest  // gh-32617
+	@ValueSource(strings = {
+			"https://evil.com\\@example.com/path",
+			"https://evil.com\\.example.com/path",
+			"https://evil.com\\example.com/path"
+	})
+	void fromUriStringDoesNotAllowBackslashInAuthority(String uri) {
+		UriComponents result = UriComponentsBuilder.fromUriString(uri).build();
+
+		// A backslash terminates the authority, it is neither part of the user info nor of the host
+		assertThat(result.getHost()).isEqualTo("evil.com");
+		assertThat(result.getUserInfo()).isNull();
+		assertThat(result.getPath()).startsWith("\\");
+	}
+
+	@ParameterizedTest  // gh-32617
+	@ValueSource(strings = {
+			"https://evil.com\\@example.com/path",
+			"https://evil.com\\.example.com/path",
+			"https://evil.com\\example.com/path"
+	})
+	void fromHttpUrlDoesNotAllowBackslashInAuthority(String url) {
+		UriComponents result = UriComponentsBuilder.fromHttpUrl(url).build();
+
+		assertThat(result.getHost()).isEqualTo("evil.com");
+		assertThat(result.getUserInfo()).isNull();
+		assertThat(result.getPath()).startsWith("\\");
+	}
+
+	@Test  // gh-32617
+	void fromUriStringDoesNotAllowBackslashInPort() {
+		UriComponents result = UriComponentsBuilder.fromUriString("https://evil.com:8080\\.example.com/path").build();
+
+		assertThat(result.getHost()).isEqualTo("evil.com");
+		assertThat(result.getPort()).isEqualTo(8080);
+		assertThat(result.getPath()).isEqualTo("\\.example.com/path");
+	}
+
+	@Test  // gh-32617
+	void fromUriStringDoesNotAllowBackslashInScheme() {
+		UriComponents result = UriComponentsBuilder.fromUriString("\\example.com:8080/path").build();
+
+		assertThat(result.getScheme()).isNull();
+		assertThat(result.getHost()).isNull();
+		assertThat(result.getPath()).isEqualTo("\\example.com:8080/path");
+	}
+
 	@Test
 	void fromHttpUrlWithoutFragment() {
 		String httpUrl = "http://localhost:8080/test/print";
