@@ -16,6 +16,8 @@
 
 package org.springframework.web.util;
 
+import java.util.Locale;
+
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
@@ -137,6 +139,25 @@ class UrlPathHelperTests {
 		testKeepSemicolonContent("/test;jsessionid=1234/anotherTest", "/test/anotherTest");
 		testKeepSemicolonContent("/test;jsessionid=;a=b", "/test;a=b");
 		testKeepSemicolonContent("/somethingLongerThan12;jsessionid=1234", "/somethingLongerThan12");
+	}
+
+	@Test  // gh-33143
+	void getRequestKeepSemicolonContentIsNotAffectedByDefaultLocale() {
+		Locale defaultLocale = Locale.getDefault();
+		try {
+			// In the Turkish locale 'I' lowercases to the dotless 'ı', so an
+			// upper case ";JSESSIONID=" used to no longer be recognized and
+			// was left in the request URI used for request mapping.
+			Locale.setDefault(new Locale("tr", "TR"));
+			helper.setRemoveSemicolonContent(false);
+
+			testKeepSemicolonContent("/test;JSESSIONID=1234", "/test");
+			testKeepSemicolonContent("/test;JSESSIONID=1234/anotherTest", "/test/anotherTest");
+			testKeepSemicolonContent("/test;a=b;JSESSIONID=1234;c=d", "/test;a=b;c=d");
+		}
+		finally {
+			Locale.setDefault(defaultLocale);
+		}
 	}
 
 	private void testKeepSemicolonContent(String requestUri, String expectedPath) {

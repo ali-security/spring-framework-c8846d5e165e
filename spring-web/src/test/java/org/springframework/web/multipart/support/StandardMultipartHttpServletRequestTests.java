@@ -18,18 +18,21 @@ package org.springframework.web.multipart.support;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 
 import org.junit.jupiter.api.Test;
 
 import org.springframework.http.converter.FormHttpMessageConverter;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.testfixture.http.MockHttpOutputMessage;
 import org.springframework.web.testfixture.servlet.MockHttpServletRequest;
 import org.springframework.web.testfixture.servlet.MockPart;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
 /**
  * Unit tests for {@link StandardMultipartHttpServletRequest}.
@@ -89,6 +92,27 @@ public class StandardMultipartHttpServletRequestTests {
 						"Content-Length: 6\r\n" +
 						"\r\n" +
 						"myBody\r\n");
+	}
+
+
+	@Test  // gh-33143
+	void handleParseFailureIsNotAffectedByDefaultLocale() {
+		Locale defaultLocale = Locale.getDefault();
+		try {
+			// In the Turkish locale 'I' lowercases to the dotless 'ı', so an
+			// upper case "SIZE EXCEEDED" message used to no longer be
+			// recognized as a max upload size failure.
+			Locale.setDefault(new Locale("tr", "TR"));
+
+			StandardMultipartHttpServletRequest request =
+					new StandardMultipartHttpServletRequest(new MockHttpServletRequest());
+
+			assertThatExceptionOfType(MaxUploadSizeExceededException.class).isThrownBy(() ->
+					request.handleParseFailure(new IllegalStateException("MAXIMUM REQUEST SIZE EXCEEDED")));
+		}
+		finally {
+			Locale.setDefault(defaultLocale);
+		}
 	}
 
 

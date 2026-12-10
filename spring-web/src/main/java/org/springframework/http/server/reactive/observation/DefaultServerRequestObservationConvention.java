@@ -1,5 +1,5 @@
 /*
- * Copyright 2002-2022 the original author or authors.
+ * Copyright 2002-2024 the original author or authors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,6 +15,8 @@
  */
 
 package org.springframework.http.server.reactive.observation;
+
+import java.util.Locale;
 
 import io.micrometer.common.KeyValue;
 import io.micrometer.common.KeyValues;
@@ -82,7 +84,7 @@ public class DefaultServerRequestObservationConvention implements ServerRequestO
 
 	@Override
 	public String getContextualName(ServerRequestObservationContext context) {
-		String httpMethod = context.getCarrier().getMethod().name().toLowerCase();
+		String httpMethod = context.getCarrier().getMethod().name().toLowerCase(Locale.ROOT);
 		if (context.getPathPattern() != null) {
 			return "http %s %s".formatted(httpMethod, context.getPathPattern());
 		}
