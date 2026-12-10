@@ -18,6 +18,7 @@ package org.springframework.http.codec.xml;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.Map;
 
 import javax.xml.stream.events.XMLEvent;
 
@@ -26,6 +27,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
+import org.springframework.core.codec.Hints;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferLimitException;
 import org.springframework.core.testfixture.io.buffer.AbstractLeakCheckingTests;
@@ -89,12 +91,37 @@ public class XmlEventDecoderTests extends AbstractLeakCheckingTests {
 	}
 
 	@Test
-	public void toXMLEventsWithLimit() {
+	public void toXMLEventsWithLimitOnPendingBytes() {
+
+		this.decoder.setMaxInMemorySize(20);
+
+		// No XML event can be emitted until the start tag is complete,
+		// so the unterminated attribute value is held by the parser.
+		Flux<String> source = Flux.just(
+				"<pojo>", "<foo>", "foofoo", "</foo>", "<bar attr=\"", "barbarbar", "barbarbar", "barbarbar",
+				"\">", "barbar", "</bar>", "</pojo>");
+
+		Flux<XMLEvent> events = this.decoder.decode(
+				source.map(this::stringBuffer), null, null, Collections.emptyMap());
+
+		StepVerifier.create(events)
+				.consumeNextWith(e -> assertThat(e.isStartDocument()).isTrue())
+				.consumeNextWith(e -> assertStartElement(e, "pojo"))
+				.consumeNextWith(e -> assertStartElement(e, "foo"))
+				.consumeNextWith(e -> assertCharacters(e, "foofoo"))
+				.consumeNextWith(e -> assertEndElement(e, "foo"))
+				.expectError(DataBufferLimitException.class)
+				.verify();
+	}
+
+	@Test
+	public void toXMLEventsWithLimitNotExceeded() {
 
 		this.decoder.setMaxInMemorySize(6);
 
+		// Events are emitted as each buffer is parsed, so the entire input may exceed the limit
 		Flux<String> source = Flux.just(
-				"<pojo>", "<foo>", "foofoo", "</foo>", "<bar>", "barbarbar", "</bar>", "</pojo>");
+				"<pojo>", "<foo>", "foofoo", "</foo>", "<bar>", "barbar", "</bar>", "</pojo>");
 
 		Flux<XMLEvent> events = this.decoder.decode(
 				source.map(this::stringBuffer), null, null, Collections.emptyMap());
@@ -106,8 +133,33 @@ public class XmlEventDecoderTests extends AbstractLeakCheckingTests {
 				.consumeNextWith(e -> assertCharacters(e, "foofoo"))
 				.consumeNextWith(e -> assertEndElement(e, "foo"))
 				.consumeNextWith(e -> assertStartElement(e, "bar"))
-				.expectError(DataBufferLimitException.class)
+				.consumeNextWith(e -> assertCharacters(e, "barbar"))
+				.consumeNextWith(e -> assertEndElement(e, "bar"))
+				.consumeNextWith(e -> assertEndElement(e, "pojo"))
+				.expectComplete()
 				.verify();
+	}
+
+	@Test
+	public void toXMLEventsWithByteTracker() {
+
+		XmlEventDecoder.ReceivedByteTracker byteTracker = new XmlEventDecoder.ReceivedByteTracker(10);
+		Map<String, Object> hints = Hints.from(XmlEventDecoder.BYTE_TRACKER_HINT, byteTracker);
+
+		Flux<XMLEvent> events = this.decoder.decode(stringBufferMono(XML), null, null, hints);
+
+		StepVerifier.create(events)
+				.expectNextCount(9)
+				.expectComplete()
+				.verify();
+
+		assertThat(byteTracker.toString()).isEqualTo(XML.getBytes(StandardCharsets.UTF_8).length + " bytes");
+		assertThat(byteTracker.isMaxInMemorySizeExceeded()).isTrue();
+
+		byteTracker.reset();
+		assertThat(byteTracker.toString()).isEqualTo("0 bytes");
+		assertThat(byteTracker.isMaxInMemorySizeExceeded()).isFalse();
+		assertThat(XmlEventDecoder.ReceivedByteTracker.NO_OP.isMaxInMemorySizeExceeded()).isFalse();
 	}
 
 	@Test
