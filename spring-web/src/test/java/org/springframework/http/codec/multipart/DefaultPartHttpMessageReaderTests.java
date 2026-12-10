@@ -24,12 +24,17 @@ import java.lang.annotation.Target;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
-import io.netty.buffer.PooledByteBufAllocator;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -38,15 +43,18 @@ import reactor.core.Exceptions;
 import reactor.core.publisher.BaseSubscriber;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.SignalType;
+import reactor.core.scheduler.Scheduler;
+import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
 import org.springframework.core.codec.DecodingException;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.buffer.DataBuffer;
-import org.springframework.core.io.buffer.DataBufferFactory;
+import org.springframework.core.io.buffer.DataBufferLimitException;
 import org.springframework.core.io.buffer.DataBufferUtils;
-import org.springframework.core.io.buffer.NettyDataBufferFactory;
+import org.springframework.core.testfixture.io.buffer.AbstractLeakCheckingTests;
 import org.springframework.http.MediaType;
 import org.springframework.lang.Nullable;
 import org.springframework.web.testfixture.http.server.reactive.MockServerHttpRequest;
@@ -61,9 +69,12 @@ import static org.springframework.core.ResolvableType.forClass;
 import static org.springframework.core.io.buffer.DataBufferUtils.release;
 
 /**
+ * Tests for {@link DefaultPartHttpMessageReader}.
+ *
  * @author Arjen Poutsma
+ * @author Brian Clozel
  */
-class DefaultPartHttpMessageReaderTests  {
+class DefaultPartHttpMessageReaderTests extends AbstractLeakCheckingTests {
 
 	private static final String LOREM_IPSUM = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Integer iaculis metus id vestibulum nullam.";
 
@@ -71,7 +82,6 @@ class DefaultPartHttpMessageReaderTests  {
 
 	private static final int BUFFER_SIZE = 64;
 
-	private static final DataBufferFactory bufferFactory = new NettyDataBufferFactory(new PooledByteBufAllocator());
 
 	@ParameterizedDefaultPartHttpMessageReaderTest
 	void canRead(DefaultPartHttpMessageReader reader) {
@@ -166,7 +176,7 @@ class DefaultPartHttpMessageReaderTests  {
 				new ClassPathResource("simple.multipart", getClass()), "simple-boundary");
 		Flux<Part> result = reader.read(forClass(Part.class), request, emptyMap());
 
-		StepVerifier.create(result, 1)
+		StepVerifier.create(result)
 				.consumeNextWith(part -> part.content().subscribe(DataBufferUtils::release))
 				.thenCancel()
 				.verify();
@@ -222,7 +232,7 @@ class DefaultPartHttpMessageReaderTests  {
 	@Test
 	void tooManyParts() throws InterruptedException {
 		MockServerHttpRequest request = createRequest(
-				new ClassPathResource("simple.multipart", getClass()), "simple-boundary");
+				new ClassPathResource("files.multipart", getClass()), "----WebKitFormBoundaryG8fJ50opQOML0oGD");
 
 		DefaultPartHttpMessageReader reader = new DefaultPartHttpMessageReader();
 		reader.setMaxParts(1);
@@ -231,8 +241,7 @@ class DefaultPartHttpMessageReaderTests  {
 
 		CountDownLatch latch = new CountDownLatch(1);
 		StepVerifier.create(result)
-				.consumeNextWith(part -> testPart(part, null,
-						"This is implicitly typed plain ASCII text.\r\nIt does NOT end with a linebreak.", latch)).as("Part 1")
+				.consumeNextWith(part -> testBrowserFile(part, "file2", "a.txt", LOREM_IPSUM, latch)).as("Part 1")
 				.expectError(DecodingException.class)
 				.verify();
 
@@ -277,7 +286,7 @@ class DefaultPartHttpMessageReaderTests  {
 
 	// gh-27612
 	@Test
-	void exceedHeaderLimit() throws InterruptedException {
+	void largeBufferForHeaderDoesNotExceedLimit() throws InterruptedException {
 		Flux<DataBuffer> body = DataBufferUtils
 				.readByteChannel((new ClassPathResource("files.multipart", getClass()))::readableChannel, bufferFactory, 282);
 
@@ -299,6 +308,113 @@ class DefaultPartHttpMessageReaderTests  {
 				.verifyComplete();
 
 		latch.await();
+	}
+
+	@Test
+	void exceedHeaderLimit() {
+		MockServerHttpRequest request = createRequest(
+				new ClassPathResource("files.multipart", getClass()), "\"----WebKitFormBoundaryG8fJ50opQOML0oGD\"");
+
+		DefaultPartHttpMessageReader reader = new DefaultPartHttpMessageReader();
+		reader.setMaxHeadersSize(80);
+		Flux<Part> result = reader.read(forClass(Part.class), request, emptyMap());
+
+		StepVerifier.create(result)
+				.expectError(DataBufferLimitException.class)
+				.verify();
+	}
+
+	@Test
+	void exceedHeaderLimitWithEndOfHeadersInBuffer() {
+		// a single large buffer contains the end of headers, so the limit is exceeded upon match
+		Flux<DataBuffer> body = DataBufferUtils
+				.readByteChannel((new ClassPathResource("files.multipart", getClass()))::readableChannel, bufferFactory, 282);
+
+		MediaType contentType = new MediaType("multipart", "form-data", singletonMap("boundary", "----WebKitFormBoundaryG8fJ50opQOML0oGD"));
+		MockServerHttpRequest request = MockServerHttpRequest.post("/")
+				.contentType(contentType)
+				.body(body);
+
+		DefaultPartHttpMessageReader reader = new DefaultPartHttpMessageReader();
+		reader.setMaxHeadersSize(80);
+		Flux<Part> result = reader.read(forClass(Part.class), request, emptyMap());
+
+		StepVerifier.create(result)
+				.expectError(DataBufferLimitException.class)
+				.verify();
+	}
+
+	// gh-36694
+	@Test
+	void noTokenRequestedWhileCreatingFile(@TempDir Path tempDir) throws Exception {
+		MockServerHttpRequest request = createRequest(
+				new ClassPathResource("files.multipart", getClass()), "----WebKitFormBoundaryG8fJ50opQOML0oGD");
+
+		// hold back temporary file creation until released, to simulate a slow file system
+		CountDownLatch fileCreationGate = new CountDownLatch(1);
+		ExecutorService executor = Executors.newSingleThreadExecutor();
+		Scheduler slowScheduler = Schedulers.fromExecutor(task -> executor.execute(() -> {
+			try {
+				fileCreationGate.await();
+			}
+			catch (InterruptedException ex) {
+				Thread.currentThread().interrupt();
+			}
+			task.run();
+		}));
+
+		try {
+			DefaultPartHttpMessageReader reader = new DefaultPartHttpMessageReader();
+			reader.setMaxInMemorySize(10);
+			reader.setFileStorageDirectory(tempDir);
+			reader.setBlockingOperationScheduler(slowScheduler);
+
+			Flux<Part> result = reader.read(forClass(Part.class), request, emptyMap());
+
+			List<Part> parts = new CopyOnWriteArrayList<>();
+			AtomicReference<Throwable> error = new AtomicReference<>();
+			CountDownLatch terminated = new CountDownLatch(1);
+			BaseSubscriber<Part> subscriber = new BaseSubscriber<>() {
+				@Override
+				protected void hookOnSubscribe(Subscription subscription) {
+					request(1);
+				}
+
+				@Override
+				protected void hookOnNext(Part part) {
+					parts.add(part);
+				}
+
+				@Override
+				protected void hookOnError(Throwable throwable) {
+					error.set(throwable);
+				}
+
+				@Override
+				protected void hookFinally(SignalType type) {
+					terminated.countDown();
+				}
+			};
+			result.subscribe(subscriber);
+
+			// the first part is now waiting for its temporary file to be created:
+			// an additional downstream request must not pull the next body token
+			subscriber.request(1);
+			fileCreationGate.countDown();
+
+			assertThat(terminated.await(5, TimeUnit.SECONDS)).isTrue();
+			assertThat(error.get()).isNull();
+			assertThat(parts).hasSize(2);
+
+			CountDownLatch latch = new CountDownLatch(2);
+			testBrowserFile(parts.get(0), "file2", "a.txt", LOREM_IPSUM, latch);
+			testBrowserFile(parts.get(1), "file2", "b.txt", MUSPI_MEROL, latch);
+			assertThat(latch.await(5, TimeUnit.SECONDS)).isTrue();
+		}
+		finally {
+			fileCreationGate.countDown();
+			executor.shutdownNow();
+		}
 	}
 
 	private void testBrowser(DefaultPartHttpMessageReader reader, Resource resource, String boundary)
