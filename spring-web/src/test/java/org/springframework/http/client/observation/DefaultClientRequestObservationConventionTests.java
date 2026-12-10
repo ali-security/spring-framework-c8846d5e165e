@@ -101,6 +101,14 @@ class DefaultClientRequestObservationConventionTests {
 		assertThat(this.observationConvention.getLowCardinalityKeyValues(context)).contains(KeyValue.of("status", "IO_ERROR"));
 	}
 
+	@Test
+	void addsKeyValueForNonStandardHttpMethod() {
+		ClientRequestObservationContext context = createContext(
+				new MockClientHttpRequest(HttpMethod.valueOf("CUSTOM"), "/test"), new MockClientHttpResponse());
+		assertThat(this.observationConvention.getLowCardinalityKeyValues(context))
+				.contains(KeyValue.of("method", "none"));
+	}
+
 	private ClientRequestObservationContext createContext(ClientHttpRequest request, ClientHttpResponse response) {
 		ClientRequestObservationContext context = new ClientRequestObservationContext(request);
 		context.setResponse(response);
