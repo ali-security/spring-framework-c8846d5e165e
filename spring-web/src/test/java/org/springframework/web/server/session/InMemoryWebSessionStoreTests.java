@@ -16,16 +16,24 @@
 
 package org.springframework.web.server.session;
 
+import java.lang.reflect.Field;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.Test;
 import reactor.core.scheduler.Schedulers;
 
 import org.springframework.beans.DirectFieldAccessor;
+import org.springframework.util.ReflectionUtils;
 import org.springframework.web.server.WebSession;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -158,12 +166,172 @@ public class InMemoryWebSessionStoreTests {
 			.withMessage("Max sessions limit reached: 10000");
 	}
 
+	@Test
+	public void changeSessionIdRemovesOldId() {
+		WebSession session = insertSession();
+		String oldId = session.getId();
+
+		session.changeSessionId().block();
+
+		String newId = session.getId();
+		assertThat(newId).isNotEqualTo(oldId);
+		assertThat(this.store.getSessions()).containsOnlyKeys(newId);
+		assertThat(this.store.retrieveSession(oldId).block()).isNull();
+		assertThat(this.store.retrieveSession(newId).block()).isSameAs(session);
+
+		// A request that still holds the session saves it after the id change
+		session.save().block();
+		assertThat(this.store.getSessions()).containsOnlyKeys(newId);
+		assertThat(this.store.retrieveSession(oldId).block()).isNull();
+	}
+
+	@Test
+	public void saveAfterInvalidateWithAttributes() {
+		WebSession session = insertSession();
+		String id = session.getId();
+
+		session.invalidate().block();
+		session.getAttributes().put("foo", "bar");
+
+		assertThatIllegalStateException().isThrownBy(() -> session.save().block())
+				.withMessage("Session was invalidated");
+		assertThat(this.store.getSessions()).isEmpty();
+		assertThat(this.store.retrieveSession(id).block()).isNull();
+	}
+
+	@Test
+	public void changeSessionIdConcurrentWithSaveOfStoredSession() throws Exception {
+		// Session known to the store under its current id (e.g. a planted session id)
+		WebSession session = insertSession();
+		assertChangeSessionIdConcurrentWithSaveKeepsOnlyNewId(session);
+	}
+
+	@Test
+	public void changeSessionIdConcurrentWithFirstSave() throws Exception {
+		WebSession session = this.store.createWebSession().block();
+		assertThat(session).isNotNull();
+		session.start();
+		assertChangeSessionIdConcurrentWithSaveKeepsOnlyNewId(session);
+	}
+
+	/**
+	 * Request 1 saves the session and is paused right where it registers the
+	 * session under the id it has read, while request 2 (e.g. a login) rotates
+	 * the session id. Once both complete, the old session id must no longer
+	 * resolve to the session, or it could be used for session fixation.
+	 */
+	private void assertChangeSessionIdConcurrentWithSaveKeepsOnlyNewId(WebSession session) throws Exception {
+		String oldId = session.getId();
+		InsertTrappingMap sessions = replaceSessionsMap();
+
+		AtomicReference<Throwable> saveError = new AtomicReference<>();
+		CountDownLatch saveInProgress = new CountDownLatch(1);
+		Thread request1 = new Thread(() -> {
+			try {
+				session.save().block();
+			}
+			catch (Throwable ex) {
+				saveError.set(ex);
+			}
+			finally {
+				saveInProgress.countDown();
+			}
+		});
+		sessions.pauseInsertsFrom(request1, saveInProgress);
+		request1.start();
+		assertThat(saveInProgress.await(5, TimeUnit.SECONDS)).isTrue();
+
+		CompletableFuture<Void> request2 = CompletableFuture.runAsync(() -> session.changeSessionId().block());
+		try {
+			request2.get(500, TimeUnit.MILLISECONDS);
+		}
+		catch (TimeoutException ex) {
+			// changeSessionId is expected to wait for the in-flight save
+		}
+
+		sessions.resumeInserts();
+		request1.join(5000);
+		assertThat(request1.isAlive()).isFalse();
+		request2.get(5, TimeUnit.SECONDS);
+		assertThat(saveError.get()).isNull();
+
+		String newId = session.getId();
+		assertThat(newId).isNotEqualTo(oldId);
+		assertThat(this.store.getSessions()).containsOnlyKeys(newId);
+		assertThat(this.store.retrieveSession(oldId).block()).isNull();
+		assertThat(this.store.retrieveSession(newId).block()).isSameAs(session);
+	}
+
+	@SuppressWarnings("unchecked")
+	private InsertTrappingMap replaceSessionsMap() {
+		Field field = ReflectionUtils.findField(InMemoryWebSessionStore.class, "sessions");
+		assertThat(field).isNotNull();
+		ReflectionUtils.makeAccessible(field);
+		Map<String, Object> current = (Map<String, Object>) ReflectionUtils.getField(field, this.store);
+		assertThat(current).isNotNull();
+		InsertTrappingMap sessions = new InsertTrappingMap(current);
+		ReflectionUtils.setField(field, this.store, sessions);
+		return sessions;
+	}
+
 	private WebSession insertSession() {
 		WebSession session = this.store.createWebSession().block();
 		assertThat(session).isNotNull();
 		session.start();
 		session.save().block();
 		return session;
+	}
+
+
+	/**
+	 * Session map that pauses the first insert performed by a given thread.
+	 */
+	@SuppressWarnings("serial")
+	private static class InsertTrappingMap extends ConcurrentHashMap<String, Object> {
+
+		private final CountDownLatch resume = new CountDownLatch(1);
+
+		private volatile Thread pausedThread;
+
+		private volatile CountDownLatch paused;
+
+		InsertTrappingMap(Map<String, Object> sessions) {
+			super(sessions);
+		}
+
+		void pauseInsertsFrom(Thread thread, CountDownLatch paused) {
+			this.paused = paused;
+			this.pausedThread = thread;
+		}
+
+		void resumeInserts() {
+			this.resume.countDown();
+		}
+
+		@Override
+		public Object put(String key, Object value) {
+			pauseIfNecessary();
+			return super.put(key, value);
+		}
+
+		@Override
+		public Object putIfAbsent(String key, Object value) {
+			pauseIfNecessary();
+			return super.putIfAbsent(key, value);
+		}
+
+		private void pauseIfNecessary() {
+			if (Thread.currentThread() == this.pausedThread) {
+				this.pausedThread = null;
+				this.paused.countDown();
+				try {
+					this.resume.await(5, TimeUnit.SECONDS);
+				}
+				catch (InterruptedException ex) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
 	}
 
 }

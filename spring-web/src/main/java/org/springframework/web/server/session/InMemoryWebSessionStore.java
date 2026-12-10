@@ -26,6 +26,7 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
 import reactor.core.publisher.Mono;
@@ -181,6 +182,7 @@ public class InMemoryWebSessionStore implements WebSessionStore {
 
 		private final AtomicReference<State> state = new AtomicReference<>(State.NEW);
 
+		private final Lock lock = new ReentrantLock();
 
 		public InMemoryWebSession(Instant creationTime) {
 			this.creationTime = creationTime;
@@ -229,11 +231,17 @@ public class InMemoryWebSessionStore implements WebSessionStore {
 
 		@Override
 		public Mono<Void> changeSessionId() {
-			String currentId = this.id.get();
-			InMemoryWebSessionStore.this.sessions.remove(currentId);
-			String newId = String.valueOf(idGenerator.generateId());
-			this.id.set(newId);
-			InMemoryWebSessionStore.this.sessions.put(this.getId(), this);
+			this.lock.lock();
+			try {
+				String oldId = getId();
+				String newId = String.valueOf(idGenerator.generateId());
+				InMemoryWebSessionStore.this.sessions.remove(oldId);
+				InMemoryWebSessionStore.this.sessions.put(newId, this);
+				this.id.set(newId);
+			}
+			finally {
+				this.lock.unlock();
+			}
 			return Mono.empty();
 		}
 
@@ -241,7 +249,7 @@ public class InMemoryWebSessionStore implements WebSessionStore {
 		public Mono<Void> invalidate() {
 			this.state.set(State.EXPIRED);
 			getAttributes().clear();
-			InMemoryWebSessionStore.this.sessions.remove(this.id.get());
+			InMemoryWebSessionStore.this.sessions.remove(getId());
 			return Mono.empty();
 		}
 
@@ -257,11 +265,19 @@ public class InMemoryWebSessionStore implements WebSessionStore {
 
 			if (isStarted()) {
 				// Save
-				InMemoryWebSessionStore.this.sessions.put(this.getId(), this);
+				if (InMemoryWebSessionStore.this.sessions.get(getId()) == null) {
+					this.lock.lock();
+					try {
+						InMemoryWebSessionStore.this.sessions.putIfAbsent(getId(), this);
+					}
+					finally {
+						this.lock.unlock();
+					}
+				}
 
 				// Unless it was invalidated
 				if (this.state.get().equals(State.EXPIRED)) {
-					InMemoryWebSessionStore.this.sessions.remove(this.getId());
+					InMemoryWebSessionStore.this.sessions.remove(getId());
 					return Mono.error(new IllegalStateException("Session was invalidated"));
 				}
 			}
