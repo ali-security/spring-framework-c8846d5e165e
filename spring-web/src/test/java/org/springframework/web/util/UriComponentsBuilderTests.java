@@ -328,6 +328,91 @@ class UriComponentsBuilderTests {
 		assertThat(result.getPath()).isEqualTo("\\example.com:8080/path");
 	}
 
+	@ParameterizedTest  // gh-32211, gh-32440
+	@ValueSource(strings = {
+			"https://example.com[@evil.com/path",
+			"https://example.com[@evil.com",
+			"https://example.com[]@evil.com/path",
+			"https://user@example.com@evil.com/path"
+	})
+	void fromUriStringHostIsWhatFollowsTheLastAt(String uri) {
+		UriComponents result = UriComponentsBuilder.fromUriString(uri).build();
+
+		// Everything up to the last "@" is user info, so the host cannot be spoofed
+		assertThat(result.getHost()).isEqualTo("evil.com");
+	}
+
+	@ParameterizedTest  // gh-32211, gh-32440
+	@ValueSource(strings = {
+			"https://example.com[@evil.com/path",
+			"https://example.com[@evil.com",
+			"https://example.com[]@evil.com/path",
+			"https://user@example.com@evil.com/path"
+	})
+	void fromHttpUrlHostIsWhatFollowsTheLastAt(String url) {
+		UriComponents result = UriComponentsBuilder.fromHttpUrl(url).build();
+
+		assertThat(result.getHost()).isEqualTo("evil.com");
+	}
+
+	@ParameterizedTest  // gh-32440
+	@ValueSource(strings = {
+			"https://[evil.com/path",
+			"https://[evil.com",
+			"http://[1abc:2abc:3abc::5ABC:6abc:8080/resource"
+	})
+	void fromUriStringRejectsUnterminatedIPv6Host(String uri) {
+		assertThatIllegalArgumentException()
+				.isThrownBy(() -> UriComponentsBuilder.fromUriString(uri))
+				.withMessageStartingWith("Invalid IPV6 host");
+	}
+
+	@ParameterizedTest  // gh-32440
+	@ValueSource(strings = {
+			"https://[evil.com/path",
+			"https://[evil.com",
+			"http://[1abc:2abc:3abc::5ABC:6abc:8080/resource"
+	})
+	void fromHttpUrlRejectsUnterminatedIPv6Host(String url) {
+		assertThatIllegalArgumentException()
+				.isThrownBy(() -> UriComponentsBuilder.fromHttpUrl(url))
+				.withMessageStartingWith("Invalid IPV6 host");
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"http:///evil.com",
+			"HTTP:///evil.com",
+			"https:evil.com",
+			"HTTPS:evil.com"
+	})
+	void fromHttpUrlRejectsMissingHostRegardlessOfSchemeCase(String url) {
+		assertThatIllegalArgumentException()
+				.isThrownBy(() -> UriComponentsBuilder.fromHttpUrl(url))
+				.withMessageEndingWith("is not a valid HTTP URL");
+	}
+
+	@Test  // gh-32440
+	void fromOriginHeader() {
+		UriComponents result = UriComponentsBuilder.fromOriginHeader("https://example.com:8080").build();
+
+		assertThat(result.getScheme()).isEqualTo("https");
+		assertThat(result.getHost()).isEqualTo("example.com");
+		assertThat(result.getPort()).isEqualTo(8080);
+	}
+
+	@ParameterizedTest  // gh-32440
+	@ValueSource(strings = {
+			"http://",
+			"https://",
+			"https://[evil.com",
+			"http://[1abc:2abc:3abc::5ABC:6abc"
+	})
+	void fromOriginHeaderRejectsInvalidHost(String origin) {
+		assertThatIllegalArgumentException()
+				.isThrownBy(() -> UriComponentsBuilder.fromOriginHeader(origin));
+	}
+
 	@Test
 	void fromHttpUrlWithoutFragment() {
 		String httpUrl = "http://localhost:8080/test/print";
