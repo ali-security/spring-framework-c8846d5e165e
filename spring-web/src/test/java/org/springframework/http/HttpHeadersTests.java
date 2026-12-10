@@ -389,6 +389,18 @@ public class HttpHeadersTests {
 		assertThat(headers.getContentDisposition()).as("Invalid Content-Disposition header").isEqualTo(disposition);
 	}
 
+	@Test
+	void contentDispositionWithControlCharacters() {
+		ContentDisposition disposition = ContentDisposition.attachment()
+				.name("foo\r\nSet-Cookie: name=evil")
+				.filename("foo.txt\r\nSet-Cookie: filename=evil")
+				.build();
+		headers.setContentDisposition(disposition);
+		assertThat(headers.getFirst(HttpHeaders.CONTENT_DISPOSITION))
+				.doesNotContain("\r", "\n")
+				.isEqualTo("attachment; name=\"fooSet-Cookie: name=evil\"; filename=\"foo.txtSet-Cookie: filename=evil\"");
+	}
+
 	@Test  // SPR-11917
 	void getAllowEmptySet() {
 		headers.setAllow(Collections.emptySet());

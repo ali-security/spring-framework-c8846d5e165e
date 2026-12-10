@@ -36,6 +36,7 @@ import org.apache.tomcat.util.http.fileupload.UploadContext;
 import org.apache.tomcat.util.http.fileupload.disk.DiskFileItemFactory;
 import org.junit.jupiter.api.Test;
 
+import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpEntity;
@@ -232,6 +233,43 @@ public class FormHttpMessageConverterTests {
 		item = items.get(5);
 		assertThat(item.getFieldName()).isEqualTo("json");
 		assertThat(item.getContentType()).isEqualTo("application/json");
+	}
+
+	@Test
+	public void writeMultipartWithControlCharactersInNameAndFilename() throws Exception {
+		MultiValueMap<String, Object> parts = new LinkedMultiValueMap<>();
+		parts.add("field\r\nX-Injected: name", "value");
+		Resource resource = new ByteArrayResource("content".getBytes(StandardCharsets.UTF_8)) {
+			@Override
+			public String getFilename() {
+				return "evil.txt\r\nContent-Type: text/html";
+			}
+		};
+		parts.add("file", resource);
+
+		MockHttpOutputMessage outputMessage = new MockHttpOutputMessage();
+		this.converter.write(parts, MULTIPART_FORM_DATA, outputMessage);
+
+		assertThat(outputMessage.getBodyAsString(StandardCharsets.UTF_8))
+				.doesNotContain("\r\nX-Injected: name")
+				.doesNotContain("\r\nContent-Type: text/html");
+
+		// see if Commons FileUpload can read what we wrote
+		FileUpload fileUpload = new FileUpload();
+		fileUpload.setFileItemFactory(new DiskFileItemFactory());
+		RequestContext requestContext = new MockHttpOutputMessageRequestContext(outputMessage);
+		List<FileItem> items = fileUpload.parseRequest(requestContext);
+		assertThat(items).hasSize(2);
+		FileItem item = items.get(0);
+		assertThat(item.isFormField()).isTrue();
+		assertThat(item.getFieldName()).isEqualTo("fieldX-Injected: name");
+		assertThat(item.getString()).isEqualTo("value");
+
+		item = items.get(1);
+		assertThat(item.isFormField()).isFalse();
+		assertThat(item.getFieldName()).isEqualTo("file");
+		assertThat(item.getName()).isEqualTo("evil.txtContent-Type: text/html");
+		assertThat(item.getString()).isEqualTo("content");
 	}
 
 	@Test

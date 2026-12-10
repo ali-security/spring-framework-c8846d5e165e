@@ -162,6 +162,15 @@ class ContentDispositionTests {
 	}
 
 	@Test
+	void parseBackslashInName() {
+		String s = "form-data; name=\"foo\\\"bar\"; filename=\"foo.txt\"";
+		ContentDisposition cd = ContentDisposition.parse(s);
+		assertThat(cd.getName()).isEqualTo("foo\"bar");
+		assertThat(cd.getFilename()).isEqualTo("foo.txt");
+		assertThat(cd.toString()).isEqualTo(s);
+	}
+
+	@Test
 	void parseBackslashInLastPosition() {
 		ContentDisposition cd = ContentDisposition.parse("form-data; name=\"foo\"; filename=\"bar\\\"");
 		assertThat(cd.getName()).isEqualTo("foo");
@@ -293,6 +302,49 @@ class ContentDispositionTests {
 		tester.accept("foo.txt\\", "foo.txt\\\\");
 		tester.accept("foo.txt\\\\", "foo.txt\\\\\\\\");
 		tester.accept("foo.txt\\\\\\", "foo.txt\\\\\\\\\\\\");
+	}
+
+	@Test
+	void formatWithNameWithQuotes() {
+		ContentDisposition cd = ContentDisposition.formData()
+				.name("foo\"; filename=\"evil.exe")
+				.build();
+		assertThat(cd.toString()).isEqualTo("form-data; name=\"foo\\\"; filename=\\\"evil.exe\"");
+
+		ContentDisposition parsed = ContentDisposition.parse(cd.toString());
+		assertThat(parsed.getName()).isEqualTo("foo\"; filename=\"evil.exe");
+		assertThat(parsed.getFilename()).isNull();
+		assertThat(parsed).isEqualTo(cd);
+	}
+
+	@Test
+	void formatWithControlCharactersInNameAndFilename() {
+		ContentDisposition cd = ContentDisposition.formData()
+				.name("foo\r\nX-Injected: name")
+				.filename("bar\r\nX-Injected: filename\u0000\t\u001F\u007F.txt")
+				.build();
+		assertThat(cd.toString())
+				.doesNotContain("\r", "\n")
+				.isEqualTo("form-data; name=\"fooX-Injected: name\"; filename=\"barX-Injected: filename.txt\"");
+
+		cd = ContentDisposition.attachment()
+				.filename("bar\r\n\r\n<html>.txt", StandardCharsets.US_ASCII)
+				.build();
+		assertThat(cd.toString())
+				.doesNotContain("\r", "\n")
+				.isEqualTo("attachment; filename=\"bar<html>.txt\"");
+	}
+
+	@Test
+	void formatWithControlCharactersInEncodedFilename() {
+		ContentDisposition cd = ContentDisposition.attachment()
+				.name("foo\r\nX-Injected: name")
+				.filename("中文\r\nX-Injected: filename.txt", StandardCharsets.UTF_8)
+				.build();
+		assertThat(cd.toString())
+				.doesNotContain("\r", "\n")
+				.isEqualTo("attachment; name=\"fooX-Injected: name\"; " +
+						"filename*=UTF-8''%E4%B8%AD%E6%96%87%0D%0AX-Injected%3A%20filename.txt");
 	}
 
 	@Test
